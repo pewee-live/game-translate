@@ -1,0 +1,9 @@
+mss
+pygetwindow
+paddlepaddle==2.6.2
+paddleocr==2.8.1
+deep-translator
+PyQt6
+opencv-python
+numpy==1.26.4
+pysocks
