@@ -1,0 +1,15 @@
+# Environment config (contains API keys)
+.env
+
+# Runtime cache (per-game region selections)
+regions.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# OS
+Thumbs.db
+.DS_Store

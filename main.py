@@ -1,4 +1,3 @@
-import sys
 import ctypes
 
 # Make the process DPI aware to fix coordinate mismatch on Windows displays with scaling > 100%
@@ -10,103 +9,247 @@ except Exception:
     except Exception:
         pass
 
+import difflib
+import sys
 import time
+
+from PyQt6.QtCore import QTimer, QThread, pyqtSignal
 from PyQt6.QtWidgets import QApplication
-from PyQt6.QtCore import QTimer
+
+from config import config
 from capture import WindowCapture
 from ocr import GameOCR
-from translator import TextTranslator
+from translator import create_translator, OCR_LANG_TO_SOURCE
 from overlay import SubtitleOverlay
+from window_picker import pick_window
+from region_selector import select_region
+
+
+class TranslateWorker(QThread):
+    """Runs translation on a background thread so the UI stays responsive.
+
+    Streams chunks back to the main thread via signals, letting the subtitle
+    update incrementally without blocking the OCR timer.
+    """
+
+    chunk = pyqtSignal(str)
+    finished_text = pyqtSignal(str, float)  # (full_text, elapsed_seconds)
+
+    def __init__(self, translator, text):
+        super().__init__()
+        self._translator = translator
+        self._text = text
+
+    def run(self):
+        t0 = time.time()
+        accumulated = []
+
+        def on_chunk(delta):
+            accumulated.append(delta)
+            self.chunk.emit("".join(accumulated))
+
+        try:
+            result = self._translator.translate_stream(self._text, on_chunk=on_chunk)
+        except Exception as exc:
+            print("[translate-thread] error:", exc)
+            result = self._text
+        self.finished_text.emit(result, time.time() - t0)
 
 
 class GameTranslatorAgent:
-    def __init__(
-        self, target_window_title, use_proxy=False, proxy_url=None, crop_ratio=None
-    ):
+    def __init__(self, target_window_title, hwnd=None, app=None, crop_ratio=None):
         self.target_window_title = target_window_title
         self.crop_ratio = crop_ratio
+        self.last_text = ""
+        self._translate_worker = None
 
-        print("Initializing Screen Capture...")
-        self.capture = WindowCapture(target_window_title)
+        print(config)
 
-        print("Initializing OCR (PaddleOCR)...")
-        # en japan ....
-        self.ocr = GameOCR(lang="japan")
-
-        print("Initializing Translator...")
-        proxies = None
-        if use_proxy and proxy_url:
-            proxies = {"http": proxy_url, "https": proxy_url}
-            print(f"Using proxy: {proxy_url}")
-
-        self.translator = TextTranslator(target_lang="zh-CN", proxies=proxies)
-
-        print("Initializing UI Overlay...")
-        self.app = QApplication(sys.argv)
-        self.overlay = SubtitleOverlay()
+        # --- Show the overlay FIRST so it appears even if later init fails ---
+        self.app = app if app is not None else QApplication(sys.argv)
+        # Tool-window-only app: prevent Qt from quitting when it sees no "main" window.
+        self.app.setQuitOnLastWindowClosed(False)
+        # Ensure background threads are stopped before the process exits.
+        self.app.aboutToQuit.connect(self._cleanup_threads)
+        self.overlay = SubtitleOverlay(font_size=config.overlay_font_size)
+        self.overlay.update_text("初始化中...")
         self.overlay.show()
 
-        self.timer = QTimer()
-        self.timer.timeout.connect(self.process_frame)
-        self.timer.start(1000)  # Run every 1000 ms (1 FPS)
+        # --- Heavy init (each guarded so the overlay stays alive) ---
+        self.capture = None
+        self.ocr = None
+        self.translator = None
 
-        self.last_text = ""
+        try:
+            print("Initializing Screen Capture...")
+            self.capture = WindowCapture(target_window_title, hwnd=hwnd)
+        except Exception as exc:
+            self.overlay.update_text("窗口抓取失败: " + str(exc)[:120])
+            print("[init] capture failed:", exc)
+
+        try:
+            print("Initializing Translator...")
+            proxy = config.proxy_url if config.use_proxy else None
+            source_lang = OCR_LANG_TO_SOURCE.get(config.ocr_lang, "ja")
+            self.translator = create_translator(
+                provider=config.translator_provider,
+                source_lang=source_lang,
+                target_lang="zh-CN",
+                api_key=config.translator_api_key,
+                fallbacks=config.translator_fallbacks,
+                proxy_url=proxy,
+                llm_config=config.llm_config_dict(),
+            )
+        except Exception as exc:
+            self.overlay.update_text("翻译器初始化失败: " + str(exc)[:120])
+            print("[init] translator failed:", exc)
+
+        try:
+            print("Initializing OCR (PaddleOCR)...")
+            self.ocr = GameOCR(
+                lang=config.ocr_lang,
+                min_confidence=config.ocr_min_confidence,
+            )
+        except Exception as exc:
+            self.overlay.update_text("OCR初始化失败: " + str(exc)[:120])
+            print("[init] OCR failed:", exc)
+
+        # --- Timers (callbacks are guarded so PyQt6 won't crash on errors) ---
+        self.timer = QTimer()
+        self.timer.timeout.connect(self._safe_process_frame)
+        self.timer.start(config.ocr_interval_ms)
+
+        self.pos_timer = QTimer()
+        self.pos_timer.timeout.connect(self._safe_update_position)
+        self.pos_timer.start(50)
+
+    def _cleanup_threads(self):
+        """Stop background threads gracefully before the process exits."""
+        if self._translate_worker is not None and self._translate_worker.isRunning():
+            print("[shutdown] waiting for translate thread...")
+            self._translate_worker.quit()
+            self._translate_worker.wait(5000)
+            print("[shutdown] translate thread stopped")
+
+    def _safe_update_position(self):
+        try:
+            self.update_overlay_position()
+        except Exception as exc:
+            print("[pos_timer] error:", exc)
+
+    def _safe_process_frame(self):
+        try:
+            self.process_frame()
+        except Exception as exc:
+            print("[frame_timer] error:", exc)
+
+    def update_overlay_position(self):
+        if self.capture is None:
+            return
+        rect = self.capture.get_window_rect()
+        if rect:
+            self.overlay.update_position(rect)
+        else:
+            self.overlay.update_text("找不到窗口: " + self.target_window_title)
 
     def process_frame(self):
-        img, rect = self.capture.capture(crop_ratio=self.crop_ratio)
-        if img is None:
-            self.overlay.update_text(f"找不到窗口: {self.target_window_title}")
+        if self.capture is None or self.ocr is None or self.translator is None:
             return
 
-        self.overlay.update_position(rect)
+        t_start = time.time()
+        img, rect = self.capture.capture(crop_ratio=self.crop_ratio)
+        if img is None:
+            self.overlay.update_text("找不到窗口: " + self.target_window_title)
+            return
 
+        if not self.overlay.isVisible():
+            self.overlay.update_position(rect)
+
+        t_ocr_start = time.time()
         texts = self.ocr.extract_text(img)
+        t_ocr = time.time() - t_ocr_start
         if not texts:
+            print("[frame] OCR: no text found (" + str(round(t_ocr, 2)) + "s)")
             return
 
         combined_original_text = " ".join(texts)
-        print(f"[OCR] 识别到文字: {combined_original_text}")
+        print("[OCR] (" + str(round(t_ocr, 2)) + "s) " + combined_original_text)
 
-        import difflib
-
-        # Calculate similarity with the last translated text
         similarity = 0.0
         if self.last_text:
             similarity = difflib.SequenceMatcher(
                 None, combined_original_text, self.last_text
             ).ratio()
+        print("[frame] similarity=" + str(round(similarity, 2)) + " threshold=0.85")
 
-        # Only translate if similarity is less than 85% (to ignore minor OCR jitters)
         if similarity < 0.85:
-            translated_text = self.translator.translate(combined_original_text)
+            if self._translate_worker is not None and self._translate_worker.isRunning():
+                print("[frame] previous translation still running, skipping")
+                return
 
-            if translated_text:
-                self.overlay.update_text(translated_text)
+            self.overlay.update_text("翻译中...")
+
+            def on_chunk(full_text):
+                self.overlay.update_text(full_text)
+
+            def on_done(result, elapsed):
+                self._translate_worker = None
+                if result:
+                    self.overlay.update_text(result)
+                print("[translate] (" + str(round(elapsed, 2)) + "s) " + result)
+                print("[frame] total=" + str(round(time.time() - t_start, 2)) + "s "
+                      "(OCR=" + str(round(t_ocr, 2)) + "s + translate=" + str(round(elapsed, 2)) + "s)")
+
+            self._translate_worker = TranslateWorker(self.translator, combined_original_text)
+            self._translate_worker.chunk.connect(on_chunk)
+            self._translate_worker.finished_text.connect(on_done)
+            # When the thread exits, clear the reference so it can be GC'd.
+            self._translate_worker.finished.connect(lambda: setattr(self, "_translate_worker", None))
+            self._translate_worker.start()
 
             self.last_text = combined_original_text
 
     def run(self):
-        print(f"Starting Game Translator Agent targeting: '{self.target_window_title}'")
+        print("Starting Game Translator Agent targeting: '" + self.target_window_title + "'")
         sys.exit(self.app.exec())
 
 
-if __name__ == "__main__":
-    # Settings
-    TARGET_WINDOW = "Notepad"
+def main():
+    import traceback
 
-    # Proxy Settings
-    USE_PROXY = True
-    # Default is 127.0.0.1:10808 (e.g. for v2ray/clash). Change if your proxy port is different.
-    PROXY_URL = "socks5://127.0.0.1:20808"
+    app = QApplication(sys.argv)
 
-    # Region Cropping Settings
-    # To only recognize a specific part of the window (like the dialogue box at the bottom), set this.
-    # Format: (left_ratio, top_ratio, width_ratio, height_ratio) where values are 0.0 ~ 1.0
-    # For example, to only capture the bottom 30% of the window: (0.0, 0.7, 1.0, 0.3)
-    # Set to None to capture the entire window.
-    # CROP_RATIO = None
-    CROP_RATIO = (0.2, 0.1, 0.6, 0.6)
+    print("请在弹出的窗口中选择要翻译的游戏...")
+    selection = pick_window()
+    if selection is None:
+        print("未选择窗口，程序退出。")
+        return
+    hwnd, title = selection
+    print("已选择窗口: " + title + " (hwnd=" + str(hwnd) + ")")
+
+    # Region selection: drag a box over the dialogue text area.
+    # Cached per-game in regions.json; first run shows a selector dialog.
+    temp_capture = WindowCapture(title, hwnd=hwnd)
+    print("请在弹出的窗口中拖动选择对话框区域...")
+    crop_ratio = select_region(temp_capture, title)
+    if crop_ratio is None:
+        print("未选择区域，将识别整个窗口")
+    else:
+        print("区域设定: " + str(crop_ratio))
+
     agent = GameTranslatorAgent(
-        TARGET_WINDOW, use_proxy=USE_PROXY, proxy_url=PROXY_URL, crop_ratio=CROP_RATIO
+        target_window_title=title,
+        hwnd=hwnd,
+        app=app,
+        crop_ratio=crop_ratio,
     )
-    agent.run()
+    try:
+        agent.run()
+    except Exception:
+        traceback.print_exc()
+        from PyQt6.QtWidgets import QMessageBox
+        QMessageBox.critical(None, "错误", traceback.format_exc()[:2000])
+
+
+if __name__ == "__main__":
+    main()
