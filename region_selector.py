@@ -1,20 +1,23 @@
 """Interactive dialogue-box region selector.
 
 Shows a screenshot of the chosen game window and lets the user drag a box over
-the dialogue area. The selection is cached in regions.json keyed by window title,
-so the same game only needs to be configured once.
+the dialogue area. Also lets the user pick the translation provider.
+Selections are cached in regions.json keyed by window title.
 """
 
 import json
 import os
 
 from PyQt6.QtCore import Qt, QRectF, QPointF
-from PyQt6.QtGui import QImage, QPainter, QPen, QColor, QPixmap, QFont
+from PyQt6.QtGui import QImage, QPainter, QPen, QColor, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QCheckBox,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -24,11 +27,20 @@ from PyQt6.QtWidgets import (
 _CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "regions.json")
 _DISPLAY_W = 980
 
+PROVIDERS = {
+    "llm": "LLM (AI翻译，质量最佳)",
+    "google": "Google (免费，可能被限流)",
+    "mymemory": "MyMemory (免费，无需Key)",
+    "deepl": "DeepL (需Key，质量高)",
+    "microsoft": "微软 Azure (需Key)",
+    "papago": "Papago (需Key，日韩语最佳)",
+    "yandex": "Yandex (需Key)",
+    "libre": "LibreTranslate (需Key)",
+}
+
 
 def _bgr_to_qpixmap(img_bgr):
-    """numpy BGR array -> QPixmap, scaled to fit the selector display."""
     import cv2
-
     rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
     qimg = QImage(
         rgb.data, rgb.shape[1], rgb.shape[0], rgb.shape[1] * 3, QImage.Format.Format_RGB888
@@ -39,40 +51,55 @@ def _bgr_to_qpixmap(img_bgr):
     return pm
 
 
-def load_cached_ratio(title):
-    """Return cached crop_ratio for *title*, or None."""
+def _load_cache():
     try:
         with open(_CACHE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return tuple(data.get(title))
+            return json.load(f)
     except Exception:
+        return {}
+
+
+def load_cached_ratio(title):
+    data = _load_cache()
+    entry = data.get(title)
+    if entry is None:
         return None
+    if isinstance(entry, list):
+        return tuple(entry)
+    val = entry.get("ratio")
+    return tuple(val) if val else None
 
 
-def save_cached_ratio(title, ratio):
-    """Persist crop_ratio for *title* into the cache file."""
+def load_cached_provider(title):
+    data = _load_cache()
+    entry = data.get(title)
+    if isinstance(entry, dict):
+        return entry.get("provider")
+    return None
+
+
+def save_cached(title, ratio, provider=None):
     try:
-        data = {}
-        if os.path.exists(_CACHE_FILE):
-            with open(_CACHE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        data[title] = list(ratio)
+        data = _load_cache()
+        data[title] = {"ratio": list(ratio) if ratio else None, "provider": provider}
         with open(_CACHE_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as exc:
         print("[region] failed to save cache:", exc)
 
 
-class _DragLabel(QLabel):
-    """A QLabel showing the screenshot that captures a dragged rectangle."""
+def save_cached_ratio(title, ratio):
+    save_cached(title, ratio)
 
+
+class _DragLabel(QLabel):
     def __init__(self):
         super().__init__()
         self.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self._start = None
         self._end = None
         self._pm = None
-        self.on_region = None  # callback(ratio_tuple_or_None)
+        self.on_region = None
 
     def set_pixmap_data(self, pm):
         self._pm = pm
@@ -117,77 +144,109 @@ class _DragLabel(QLabel):
         super().paintEvent(e)
         if self._start is not None and self._end is not None:
             p = QPainter(self)
-            pen = QPen(QColor(46, 204, 113), 2)
-            p.setPen(pen)
+            p.setPen(QPen(QColor(46, 204, 113), 2))
             p.setBrush(QColor(46, 204, 113, 35))
             p.drawRect(QRectF(self._start, self._end).normalized())
             p.end()
 
 
-class RegionSelectorDialog(QDialog):
-    """Modal dialog: drag a box on the game screenshot to set the OCR region."""
+def _f(v):
+    return str(round(v, 3))
 
-    def __init__(self, screenshot, title, cached_ratio=None, parent=None):
+
+class RegionSelectorDialog(QDialog):
+    def __init__(self, screenshot, title, cached_ratio=None, current_provider=None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("选择对话框区域")
+        self.setWindowTitle("选择对话框区域与翻译引擎")
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-        self.resize(1020, 720)
+        self.resize(1020, 760)
         self._ratio = cached_ratio
         self._title = title
+        self._provider = current_provider
+        self._capture = None
+        self._build(screenshot)
 
+    def _build(self, screenshot):
         root = QVBoxLayout(self)
-
-        hint = QLabel(
-            "在下方游戏画面上，用鼠标拖动选取对话文字所在的区域。"
-        )
-        hint.setStyleSheet("font-size: 14px; padding: 6px;")
-        root.addWidget(hint)
-
+        root.addWidget(QLabel("在下方游戏画面上，用鼠标拖动选取对话文字所在的区域。"))
         self.ratio_label = QLabel(self._ratio_text())
-        self.ratio_label.setStyleSheet(
-            "color: #2ecc71; font-family: Consolas, monospace; font-size: 13px; padding: 4px 6px;"
-        )
+        self.ratio_label.setStyleSheet("color: #2ecc71; font-family: Consolas, monospace; font-size: 13px; padding: 4px 6px;")
         root.addWidget(self.ratio_label)
-
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         inner = QWidget()
-        inner_layout = QVBoxLayout(inner)
-        inner_layout.setContentsMargins(0, 0, 0, 0)
+        il = QVBoxLayout(inner)
+        il.setContentsMargins(0, 0, 0, 0)
         self.canvas = _DragLabel()
         self.canvas.on_region = self._on_region
-        pm = _bgr_to_qpixmap(screenshot)
-        self.canvas.set_pixmap_data(pm)
-        inner_layout.addWidget(self.canvas)
+        self.canvas.set_pixmap_data(_bgr_to_qpixmap(screenshot))
+        il.addWidget(self.canvas)
         scroll.setWidget(inner)
         root.addWidget(scroll, 1)
+        root.addWidget(self._build_provider_row())
+        root.addLayout(self._build_buttons())
 
+    def _build_provider_row(self):
+        row = QHBoxLayout()
+        row.addWidget(QLabel("翻译引擎:"))
+        self.provider_combo = QComboBox()
+        keys = list(PROVIDERS.keys())
+        for key in keys:
+            self.provider_combo.addItem(PROVIDERS[key], key)
+        cur = self._provider if self._provider in PROVIDERS else "llm"
+        self.provider_combo.setCurrentIndex(keys.index(cur))
+        self.provider_combo.currentIndexChanged.connect(self._on_provider_change)
+        row.addWidget(self.provider_combo, 1)
+        self.model_label = QLabel("模型:")
+        self.model_input = QLineEdit()
+        self.model_input.setPlaceholderText("glm-4-flash")
+        self.model_input.setMaximumWidth(160)
+        row.addWidget(self.model_label)
+        row.addWidget(self.model_input)
+
+        self.proxy_check = QCheckBox("使用代理")
+        self.proxy_check.toggled.connect(self._on_proxy_toggle)
+        row.addWidget(self.proxy_check)
+        self.proxy_input = QLineEdit()
+        self.proxy_input.setPlaceholderText("socks5://127.0.0.1:20808")
+        self.proxy_input.setMaximumWidth(200)
+        row.addWidget(self.proxy_input)
+
+        w = QWidget()
+        w.setLayout(row)
+        return w
+
+    def _build_buttons(self):
         buttons = QHBoxLayout()
         self.status = QLabel("")
         self.status.setStyleSheet("color: #7f8c9b;")
         buttons.addWidget(self.status)
         buttons.addStretch(1)
-
         regrab_btn = QPushButton("重新截图")
         regrab_btn.clicked.connect(self._regrab)
         buttons.addWidget(regrab_btn)
-
         clear_btn = QPushButton("清除选区 (整个窗口)")
         clear_btn.clicked.connect(self._clear)
         buttons.addWidget(clear_btn)
-
         ok_btn = QPushButton("确定")
         ok_btn.setDefault(True)
         ok_btn.clicked.connect(self.accept)
         buttons.addWidget(ok_btn)
-
         skip_btn = QPushButton("跳过")
         skip_btn.clicked.connect(self._skip)
         buttons.addWidget(skip_btn)
+        return buttons
 
-        root.addLayout(buttons)
+    def _on_provider_change(self):
+        self._provider = self.provider_combo.currentData()
+        is_llm = self._provider == "llm"
+        self.model_label.setVisible(is_llm)
+        self.model_input.setVisible(is_llm)
+        self.proxy_check.setVisible(not is_llm)
+        self.proxy_input.setVisible(not is_llm and self.proxy_check.isChecked())
 
-        self._capture = None  # set by caller via set_capture
+    def _on_proxy_toggle(self, checked):
+        self.proxy_input.setVisible(checked)
 
     def set_capture(self, capture):
         self._capture = capture
@@ -201,7 +260,7 @@ class RegionSelectorDialog(QDialog):
     def _on_region(self, ratio):
         self._ratio = ratio
         self.ratio_label.setText(self._ratio_text())
-        self.status.setText("选区已设定，点“确定”开始翻译")
+        self.status.setText("选区已设定")
 
     def _clear(self):
         self._ratio = None
@@ -229,40 +288,49 @@ class RegionSelectorDialog(QDialog):
     def selected_ratio(self):
         return self._ratio
 
+    def selected_provider(self):
+        return self._provider
 
-def _f(v):
-    return str(round(v, 3))
+    def selected_model(self):
+        m = self.model_input.text().strip()
+        return m if m else None
+
+    def selected_proxy(self):
+        """Return (use_proxy, proxy_url). Returns (None, None) for LLM."""
+        if self._provider == "llm":
+            return None, None
+        return self.proxy_check.isChecked(), self.proxy_input.text().strip()
 
 
-def select_region(capture, title):
-    """Show the selector and return the chosen crop_ratio, or None.
-
-    Tries to use a cached ratio first. Returns None if the user skips or if the
-    screenshot can't be captured.
-    """
+def select_region(capture, title, current_provider=None, current_model=None,
+         current_proxy=False, current_proxy_url=None):
+    """Show selector, return (crop_ratio, provider, model, use_proxy, proxy_url)."""
     cached = load_cached_ratio(title)
+    cached_provider = load_cached_provider(title)
     if cached is not None:
-        print("[region] found cached ratio for '" + title + "': " + str(cached))
-
+        print("[region] cached ratio: " + str(cached))
     img, _ = capture.capture()
     if img is None:
-        print("[region] cannot capture screenshot, skipping region selection")
-        return cached  # may be None
-
-    dlg = RegionSelectorDialog(img, title, cached_ratio=cached)
+        print("[region] cannot capture, skipping")
+        return cached, cached_provider, None, None, None
+    init_provider = cached_provider or current_provider
+    dlg = RegionSelectorDialog(img, title, cached_ratio=cached, current_provider=init_provider)
     dlg.set_capture(capture)
-
+    if current_model:
+        dlg.model_input.setText(current_model)
+    if current_proxy:
+        dlg.proxy_check.setChecked(True)
+    if current_proxy_url:
+        dlg.proxy_input.setText(current_proxy_url)
+    dlg._on_provider_change()
     if cached is not None:
-        dlg.status.setText(
-            "已加载上次保存的区域。可重新拖动覆盖，或直接点“确定”。"
-        )
-
+        dlg.status.setText("已加载上次设定，可直接点“确定”")
     if dlg.exec() == QDialog.DialogCode.Accepted:
         ratio = dlg.selected_ratio()
-        if ratio is not None:
-            save_cached_ratio(title, ratio)
-            print("[region] saved ratio for '" + title + "': " + str(ratio))
-        return ratio
-
-    # User clicked "skip" -> use cache (or None = whole window)
-    return cached
+        provider = dlg.selected_provider()
+        model = dlg.selected_model()
+        use_proxy, proxy_url = dlg.selected_proxy()
+        save_cached(title, ratio, provider)
+        print("[region] saved: ratio=" + str(ratio) + " provider=" + str(provider))
+        return ratio, provider, model, use_proxy, proxy_url
+    return cached, cached_provider, None, None, None

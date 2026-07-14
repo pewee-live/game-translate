@@ -230,12 +230,33 @@ def main():
     # Region selection: drag a box over the dialogue text area.
     # Cached per-game in regions.json; first run shows a selector dialog.
     temp_capture = WindowCapture(title, hwnd=hwnd)
-    print("请在弹出的窗口中拖动选择对话框区域...")
-    crop_ratio = select_region(temp_capture, title)
+    crop_ratio, chosen_provider, chosen_model, chosen_proxy, chosen_proxy_url = select_region(
+        temp_capture, title,
+        current_provider=config.translator_provider,
+        current_model=config.llm_model,
+        current_proxy=config.use_proxy,
+        current_proxy_url=config.proxy_url,
+    )
     if crop_ratio is None:
-        print("未选择区域，将识别整个窗口")
+        print("[main] 未选择区域，将识别整个窗口")
     else:
-        print("区域设定: " + str(crop_ratio))
+        print("[main] 区域设定: " + str(crop_ratio))
+
+    # Apply runtime overrides from the region selector (without writing to .env).
+    if chosen_provider:
+        config.translator_provider = chosen_provider
+        print("[main] 翻译引擎: " + chosen_provider)
+    if chosen_model:
+        config.llm_model = chosen_model
+        print("[main] LLM 模型: " + chosen_model)
+    if chosen_proxy is not None:
+        config.use_proxy = chosen_proxy
+        if chosen_proxy_url:
+            config.proxy_url = chosen_proxy_url
+        if chosen_proxy:
+            print("[main] 代理已开启: " + config.proxy_url)
+        else:
+            print("[main] 代理已关闭")
 
     agent = GameTranslatorAgent(
         target_window_title=title,
