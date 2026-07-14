@@ -98,12 +98,13 @@ class SubtitleOverlay(QWidget):
         anim.start()
 
     # --------------------------------------------------------------- public
-    def update_text(self, text):
+    def update_text(self, text, animate=True):
         if text == self.label.text():
             return
         self.label.setText(text)
         self._fit_to_text()
-        self._fade(0.15, 1.0)
+        if animate:
+            self._fade(0.15, 1.0)
 
     def update_position(self, game_rect):
         if not game_rect:
